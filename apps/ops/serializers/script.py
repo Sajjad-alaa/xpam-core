@@ -249,7 +249,7 @@ class AutomationTriggerSerializer(BulkOrgResourceModelSerializer):
                 raise serializers.ValidationError({'library': _('No such library item')})
 
             target = _Params(item.get('parameters') or [])
-        _, secret = check_values(target, attrs.get('parameters', getattr(self.instance, 'parameters', {})),
+        __, secret = check_values(target, attrs.get('parameters', getattr(self.instance, 'parameters', {})),
                                  require_secrets=False)
         if secret:
             raise serializers.ValidationError({'parameters': _('A trigger cannot keep secret values')})
