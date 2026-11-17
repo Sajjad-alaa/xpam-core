@@ -71,7 +71,7 @@ def library_info(item, plain, secret):
     if item['kind'] == 'device':
         info['commands'] = item['commands']
     else:
-        ext, executable, _ = SCRIPT_INTERPRETERS[item['interpreter']]
+        ext, executable, __ = SCRIPT_INTERPRETERS[item["interpreter"]]
         info.update({'content': item['content'], 'interpreter': item['interpreter'], 'extension': ext,
                      'executable': executable})
     return info
