@@ -25,10 +25,10 @@ from ..const import (
     ScriptState, ScriptSharing, Types, HostResult, COMMAND_EXECUTION_DISABLED, AUTOMATION_NOT_LICENSED,
     automation_licensed,
 )
-from ..models import Script, Job, JobExecution, JobExecutionHost
+from ..models import Script, Job, JobExecution, JobExecutionHost, AutomationTrigger
 from ..serializers.script import (
     ScriptSerializer, ScriptRunSerializer, ScriptReviewSerializer, JobExecutionHostSerializer,
-    RetryFailedSerializer, check_values,
+    RetryFailedSerializer, check_values, AutomationTriggerSerializer,
 )
 from ..utils import merge_nodes_and_assets
 
@@ -449,8 +449,8 @@ class LibraryViewSet(OrgBulkModelViewSet):
 class AutomationTriggerViewSet(OrgBulkModelViewSet):
     """Runs started by an event (a server is added). Each user sees and changes the triggers they made; approvers
     see all of them."""
-    from ..models import AutomationTrigger as model
-    from ..serializers.script import AutomationTriggerSerializer as serializer_class
+    model = AutomationTrigger
+    serializer_class = AutomationTriggerSerializer
     search_fields = ('name',)
     filterset_fields = ('event', 'is_active')
     ordering_fields = ('name', 'date_last_run', 'date_created')

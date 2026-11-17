@@ -8,7 +8,7 @@ from assets.models import Asset, Node
 from common.serializers.fields import LabeledChoiceField, ObjectRelatedField, ReadableHiddenField
 from orgs.mixins.serializers import BulkOrgResourceModelSerializer
 from ..const import ScriptInterpreter, ScriptParamType, ScriptSharing, ScriptState, HostResult, RunasPolicies
-from ..models import Script, JobExecutionHost
+from ..models import Script, JobExecutionHost, AutomationTrigger
 from ..models.script import PARAM_NAME, RESERVED_PARAM
 
 __all__ = [
@@ -197,6 +197,11 @@ class JobExecutionHostSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+class _Params:
+    def __init__(self, parameters):
+        self.parameters = parameters
+
+
 class AutomationTriggerSerializer(BulkOrgResourceModelSerializer):
     creator = ReadableHiddenField(default=serializers.CurrentUserDefault())
     nodes = ObjectRelatedField(queryset=Node.objects, many=True, required=False, label=_('Only in these nodes'))
@@ -205,7 +210,6 @@ class AutomationTriggerSerializer(BulkOrgResourceModelSerializer):
     target_display = serializers.SerializerMethodField(label=_('Runs'))
 
     class Meta:
-        from ..models import AutomationTrigger
         model = AutomationTrigger
         read_only_fields = ['id', 'date_last_run', 'last_execution', 'creator_display', 'target_display',
                             'date_created', 'date_updated']
@@ -244,9 +248,7 @@ class AutomationTriggerSerializer(BulkOrgResourceModelSerializer):
             if not item:
                 raise serializers.ValidationError({'library': _('No such library item')})
 
-            class Target:
-                parameters = item.get('parameters') or []
-            target = Target
+            target = _Params(item.get('parameters') or [])
         _, secret = check_values(target, attrs.get('parameters', getattr(self.instance, 'parameters', {})),
                                  require_secrets=False)
         if secret:
