@@ -18,7 +18,7 @@ from ..const import (
     ScriptInterpreter, ScriptState, ScriptSharing, ScriptParamType, HostResult, SCRIPT_INTERPRETERS,
 )
 
-__all__ = ['Script', 'JobExecutionHost', 'is_production', 'PARAM_NAME', 'RESERVED_PARAM']
+__all__ = ['Script', 'JobExecutionHost', 'AutomationTrigger', 'is_production', 'PARAM_NAME', 'RESERVED_PARAM']
 
 PARAM_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,63}$')
 # (names the script's environment needs for itself)
@@ -146,3 +146,46 @@ class JobExecutionHost(JMSOrgBaseModel):
         if self.date_start and self.date_finished:
             return round((self.date_finished - self.date_start).total_seconds(), 1)
         return None
+
+
+class AutomationTrigger(JMSOrgBaseModel):
+    """XPAM Automation: run an approved script or a library item by itself when something happens -- for now when
+    a server is added (onboarding: inventory, hardening check, updates...). It runs as its creator: with the
+    creator's permissions on the new server (no permission, no run) and the account rule chosen here."""
+    EVENTS = [('asset_created', _('A server is added'))]
+
+    name = models.CharField(max_length=128, verbose_name=_('Name'))
+    event = models.CharField(max_length=32, choices=EVENTS, default='asset_created', verbose_name=_('When'))
+    script = models.ForeignKey('ops.Script', null=True, blank=True, on_delete=models.CASCADE, related_name='triggers',
+                               verbose_name=_('Script'))
+    library = models.CharField(max_length=64, default='', blank=True, verbose_name=_('Library item'))
+    nodes = models.ManyToManyField('assets.Node', blank=True, verbose_name=_('Only in these nodes'))
+    platforms = models.JSONField(default=list, blank=True, verbose_name=_('Only these platforms'))
+    parameters = models.JSONField(default=dict, blank=True, verbose_name=_('Parameters'))
+    runas = models.CharField(max_length=128, default='root', verbose_name=_('Run as'))
+    runas_policy = models.CharField(max_length=128, default='privileged_first', verbose_name=_('Run as policy'))
+    delay_minutes = models.IntegerField(default=2, verbose_name=_('Wait (minutes)'))
+    is_active = models.BooleanField(default=True, verbose_name=_('Active'))
+    creator = models.ForeignKey('users.User', null=True, on_delete=models.SET_NULL, related_name='+',
+                                verbose_name=_('Creator'))
+    date_last_run = models.DateTimeField(null=True, blank=True, verbose_name=_('Date last run'))
+    last_execution = models.ForeignKey('ops.JobExecution', null=True, blank=True, on_delete=models.SET_NULL,
+                                       related_name='+', verbose_name=_('Last run'))
+
+    class Meta:
+        verbose_name = _('Automation trigger')
+        unique_together = [('name', 'org_id')]
+        ordering = ['name']
+
+    def __str__(self):
+        return self.name
+
+    def matches(self, asset):
+        if self.platforms and asset.platform and asset.platform.name not in self.platforms:
+            return False
+        if self.nodes.exists():
+            keys = list(self.nodes.values_list('key', flat=True))
+            asset_keys = list(asset.nodes.values_list('key', flat=True))
+            if not any(a == k or a.startswith(k + ':') for a in asset_keys for k in keys):
+                return False
+        return True

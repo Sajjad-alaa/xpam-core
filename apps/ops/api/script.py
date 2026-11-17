@@ -32,7 +32,8 @@ from ..serializers.script import (
 )
 from ..utils import merge_nodes_and_assets
 
-__all__ = ['ScriptViewSet', 'start_execution', 'host_results_response', 'retry_failed']
+__all__ = ['ScriptViewSet', 'LibraryViewSet', 'AutomationTriggerViewSet', 'start_execution', 'host_results_response',
+           'retry_failed']
 
 FORKS = 20
 
@@ -54,22 +55,54 @@ def start_execution(execution, server_count, timeout):
         (str(execution.id),), task_id=str(execution.id), soft_time_limit=soft, time_limit=soft + 60))
 
 
-def create_script_run(request, script, assets, runas, runas_policy, plain, secret, nodes=()):
-    from .job import LoginAssetACLCheckMixin
-    refusal = script.run_refusal(request.user, assets)
-    if refusal:
-        raise PermissionDenied(refusal)
-    LoginAssetACLCheckMixin().check_login_asset_acls(request.user, assets, runas, get_request_ip_or_data(request))
-    info = {
+def script_info(script, plain, secret):
+    return {
         'script_id': str(script.id), 'name': script.name, 'version': script.version, 'content': script.content,
         'interpreter': script.interpreter, 'extension': script.extension, 'executable': script.executable,
         'timeout': script.timeout, 'success_text': script.success_text, 'values': plain,
         'secret_names': sorted(secret),
     }
+
+
+def library_info(item, plain, secret):
+    from ..const import SCRIPT_INTERPRETERS
+    info = {'library': item['id'], 'name': item['name'], 'version': 0, 'kind': item['kind'],
+            'timeout': item.get('timeout', 600), 'success_text': '', 'values': plain, 'secret_names': sorted(secret)}
+    if item['kind'] == 'device':
+        info['commands'] = item['commands']
+    else:
+        ext, executable, _ = SCRIPT_INTERPRETERS[item['interpreter']]
+        info.update({'content': item['content'], 'interpreter': item['interpreter'], 'extension': ext,
+                     'executable': executable})
+    return info
+
+
+def job_module_of(info):
+    from ..const import SCRIPT_INTERPRETERS
+    if info.get('kind') == 'device':
+        return 'network_commands'
+    return SCRIPT_INTERPRETERS[info['interpreter']][2]
+
+
+def check_run_allowed(request, script, assets, runas):
+    from .job import LoginAssetACLCheckMixin
+    if script is not None:
+        refusal = script.run_refusal(request.user, assets)
+        if refusal:
+            raise PermissionDenied(refusal)
+    LoginAssetACLCheckMixin().check_login_asset_acls(request.user, assets, runas, get_request_ip_or_data(request))
+
+
+def create_script_run(request, script, assets, runas, runas_policy, plain, secret, nodes=(), info=None):
+    """A run of a script (or, with `info` and no script, of a library item) on `assets`, started now."""
+    check_run_allowed(request, script, assets, runas)
+    info = info or script_info(script, plain, secret)
+    from orgs.utils import get_current_org
     job = Job.objects.create(
         name='script-%s' % uuid.uuid4().hex[:12], instant=True, type=Types.script, script=script,
-        module=script.job_module, args=json.dumps(info), runas=runas, runas_policy=runas_policy,
-        timeout=script.timeout, creator=request.user, org_id=script.org_id,
+        module=job_module_of(info), args=json.dumps(info), runas=runas, runas_policy=runas_policy,
+        timeout=info.get('timeout') or 600, creator=request.user,
+        org_id=script.org_id if script else get_current_org().id,
     )
     job.assets.set(assets)
     execution = job.create_execution()
@@ -77,7 +110,7 @@ def create_script_run(request, script, assets, runas, runas_policy, plain, secre
     execution.parameters = {'values': plain}
     execution.secret_parameters = json.dumps(secret) if secret else ''
     execution.save()
-    start_execution(execution, len(assets), script.timeout)
+    start_execution(execution, len(assets), info.get('timeout') or 600)
     return execution
 
 
@@ -92,6 +125,7 @@ class ScriptViewSet(OrgBulkModelViewSet):
         'approve': 'ops.approve_script',
         'reject': 'ops.approve_script',
         'run': 'ops.add_job',
+        'schedule': 'ops.add_job',
         'history': 'ops.view_script',
     }
 
@@ -113,8 +147,10 @@ class ScriptViewSet(OrgBulkModelViewSet):
         return queryset.filter(visible)
 
     def get_serializer_class(self):
+        from ..serializers.script import ScriptScheduleSerializer
         return {
             'run': ScriptRunSerializer, 'approve': ScriptReviewSerializer, 'reject': ScriptReviewSerializer,
+            'schedule': ScriptScheduleSerializer,
         }.get(self.action, ScriptSerializer)
 
     def check_author(self, script):
@@ -171,6 +207,16 @@ class ScriptViewSet(OrgBulkModelViewSet):
     @action(methods=['post'], detail=True)
     def reject(self, request, *args, **kwargs):
         return self.review(request, False)
+
+    @action(methods=['post'], detail=True)
+    def schedule(self, request, *args, **kwargs):
+        check_automation(request)
+        script = self.get_object()
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        plain, secret = check_values(script, serializer.validated_data.get('parameters'), require_secrets=False)
+        return schedule_job(request, script=script, info=script_info(script, plain, secret),
+                            data=serializer.validated_data, plain=plain, secret=secret)
 
     @action(methods=['post'], detail=True)
     def run(self, request, *args, **kwargs):
@@ -237,16 +283,25 @@ def retry_failed(request, execution):
     if not assets:
         raise ValidationError(_('There is no server to run it on again'))
     if job.type == Types.script:
-        script = get_object_or_404(Script, id=job.script_id) if job.script_id else None
-        if not script:
-            raise ValidationError(_('The script no longer exists'))
         info = json.loads(job.args or '{}')
-        if script.version != info.get('version'):
-            raise ValidationError(_('The script changed since this run; start it again'))
         values = dict(info.get('values') or {})
         values.update(serializer.validated_data.get('parameters') or {})
-        plain, secret = check_values(script, values)
-        new = create_script_run(request, script, assets, job.runas, job.runas_policy, plain, secret)
+        if info.get('library'):
+            from ..library import get_item
+            item = get_item(info['library'])
+            if not item:
+                raise ValidationError(_('This automation is no longer in the library'))
+            plain, secret = check_values(LibraryParams(item), values)
+            new = create_script_run(request, None, assets, job.runas, job.runas_policy, plain, secret,
+                                    info=library_info(item, plain, secret))
+        else:
+            script = get_object_or_404(Script, id=job.script_id) if job.script_id else None
+            if not script:
+                raise ValidationError(_('The script no longer exists'))
+            if script.version != info.get('version'):
+                raise ValidationError(_('The script changed since this run; start it again'))
+            plain, secret = check_values(script, values)
+            new = create_script_run(request, script, assets, job.runas, job.runas_policy, plain, secret)
     else:
         if job.creator_id != request.user.id:
             raise PermissionDenied(_('You do not have permission for the current job.'))
@@ -264,3 +319,149 @@ def retry_failed(request, execution):
         start_execution(new, len(assets), job.timeout)
     return Response({'execution': str(new.id), 'task_id': str(new.id), 'servers': len(assets)},
                     status=status.HTTP_201_CREATED)
+
+
+# ---------------------------------------------------------------- the library (XPAM's ready-made automations)
+class LibraryParams:
+    """A library item where check_values expects a script (its parameters)."""
+
+    def __init__(self, item):
+        self.parameters = item.get('parameters') or []
+
+
+def schedule_job(request, *, script, info, data, plain, secret):
+    """A run repeated on a schedule (crontab or interval): an approved script or a library item, never with secret
+    values (they would have to be kept)."""
+    if secret:
+        raise ValidationError({'parameters': _('A schedule cannot keep secret values; leave them empty')})
+    if script is not None and not script.is_approved:
+        raise PermissionDenied(_('Only an approved script can be scheduled'))
+    if not data.get('crontab') and not data.get('interval'):
+        raise ValidationError(_('Choose when it runs (crontab or interval in hours)'))
+    from orgs.utils import get_current_org
+    assets = merge_nodes_and_assets(data.get('nodes', []), data.get('assets', []), request.user)
+    if not assets:
+        raise ValidationError(_('None of the chosen servers is available to you'))
+    check_run_allowed(request, script, list(assets), data['runas'])
+    job = Job.objects.create(
+        name=(data.get('name') or 'schedule-%s' % uuid.uuid4().hex[:8])[:128], instant=False, type=Types.script,
+        script=script, module=job_module_of(info), args=json.dumps(info), runas=data['runas'],
+        runas_policy=data['runas_policy'], timeout=info.get('timeout') or 600, creator=request.user,
+        org_id=script.org_id if script else get_current_org().id, is_periodic=True,
+        crontab=data.get('crontab') or '', interval=data.get('interval') or None,
+    )
+    job.assets.set(assets)
+    return Response({'job': str(job.id), 'name': job.name}, status=status.HTTP_201_CREATED)
+
+
+class LibraryViewSet(OrgBulkModelViewSet):
+    """GET the items; run one, schedule one, copy a script item into one's own scripts."""
+    model = Script   # (permissions: the library is read by whoever may see scripts)
+    lookup_value_regex = '[a-z0-9-]+'
+
+    serializer_class = ScriptSerializer
+    http_method_names = ('get', 'post', 'head', 'options')
+    rbac_perms = {
+        'list': 'ops.view_script', 'retrieve': 'ops.view_script',
+        'run': 'ops.add_job', 'schedule': 'ops.add_job', 'copy': 'ops.add_script',
+    }
+
+    def check_permissions(self, request):
+        if not automation_licensed():
+            return self.permission_denied(request, AUTOMATION_NOT_LICENSED)
+        return super().check_permissions(request)
+
+    def get_serializer_class(self):
+        from ..serializers.script import ScriptRunSerializer, ScriptScheduleSerializer
+        return {'run': ScriptRunSerializer, 'schedule': ScriptScheduleSerializer}.get(self.action, ScriptSerializer)
+
+    @staticmethod
+    def item_or_404(pk):
+        from django.http import Http404
+        from ..library import get_item
+        item = get_item(pk)
+        if not item:
+            raise Http404
+        return item
+
+    @staticmethod
+    def public(item):
+        from ..library import CATEGORIES
+        data = {k: v for k, v in item.items()}
+        data['category_label'] = CATEGORIES.get(item['category'], item['category'])
+        data['vendors'] = sorted(k for k in item.get('commands', {}) if k != '*')
+        return data
+
+    def list(self, request, *args, **kwargs):
+        from ..library import library_items
+        category = request.query_params.get('category')
+        items = [self.public(i) for i in library_items() if not category or i['category'] == category]
+        search = (request.query_params.get('search') or '').lower()
+        if search:
+            items = [i for i in items if search in i['name'].lower() or search in i['description'].lower()]
+        return Response(items)
+
+    def retrieve(self, request, *args, **kwargs):
+        return Response(self.public(self.item_or_404(kwargs['pk'])))
+
+    @action(methods=['post'], detail=True)
+    def run(self, request, *args, **kwargs):
+        check_automation(request)
+        item = self.item_or_404(kwargs['pk'])
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        assets = merge_nodes_and_assets(data.get('nodes', []), data.get('assets', []), request.user)
+        if not assets:
+            raise ValidationError(_('None of the chosen servers is available to you'))
+        plain, secret = check_values(LibraryParams(item), data.get('parameters'))
+        execution = create_script_run(request, None, list(assets), data['runas'], data['runas_policy'], plain, secret,
+                                      info=library_info(item, plain, secret))
+        return Response({'execution': str(execution.id), 'task_id': str(execution.id)}, status=status.HTTP_201_CREATED)
+
+    @action(methods=['post'], detail=True)
+    def schedule(self, request, *args, **kwargs):
+        check_automation(request)
+        item = self.item_or_404(kwargs['pk'])
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        plain, secret = check_values(LibraryParams(item), serializer.validated_data.get('parameters'))
+        return schedule_job(request, script=None, info=library_info(item, plain, secret),
+                            data=serializer.validated_data, plain=plain, secret=secret)
+
+    @action(methods=['post'], detail=True)
+    def copy(self, request, *args, **kwargs):
+        item = self.item_or_404(kwargs['pk'])
+        if item['kind'] != 'script':
+            raise ValidationError(_('Device automations cannot be copied yet'))
+        name = (request.data.get('name') or '%s (copy)' % item['name'])[:128]
+        serializer = ScriptSerializer(data={
+            'name': name, 'interpreter': item['interpreter'], 'content': item['content'],
+            'parameters': item.get('parameters') or [], 'timeout': item.get('timeout', 600),
+            'changes_server': item.get('changes_server', True), 'sharing': 'private',
+            'comment': 'Copied from the XPAM library: %s' % item['name'],
+        }, context={'request': request})
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+
+class AutomationTriggerViewSet(OrgBulkModelViewSet):
+    """Runs started by an event (a server is added). Each user sees and changes the triggers they made; approvers
+    see all of them."""
+    from ..models import AutomationTrigger as model
+    from ..serializers.script import AutomationTriggerSerializer as serializer_class
+    search_fields = ('name',)
+    filterset_fields = ('event', 'is_active')
+    ordering_fields = ('name', 'date_last_run', 'date_created')
+
+    def check_permissions(self, request):
+        if not automation_licensed():
+            return self.permission_denied(request, AUTOMATION_NOT_LICENSED)
+        return super().check_permissions(request)
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if self.request.user.has_perm('ops.approve_script'):
+            return queryset
+        return queryset.filter(creator=self.request.user)

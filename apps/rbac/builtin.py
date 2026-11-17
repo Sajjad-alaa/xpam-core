@@ -37,6 +37,7 @@ automation_operator_perms = (
     ("ops", "jobexecution", "*", "*"),
     ("ops", "jobexecutionhost", "view", "jobexecutionhost"),
     ("ops", "script", "view,add,change,delete", "script"),
+    ("ops", "automationtrigger", "*", "automationtrigger"),
     ("ops", "celerytaskexecution", "view", "*"),
 )
 

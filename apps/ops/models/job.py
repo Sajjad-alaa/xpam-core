@@ -97,7 +97,7 @@ class JMSPermedInventory(JMSInventory):
             'mariadb': ['mysql'],
             'postgresql': ['postgresql'],
             'sqlserver': ['sqlserver'],
-            'ssh': ['shell', 'python', 'win_shell', 'raw', 'huawei'],
+            'ssh': ['shell', 'python', 'win_shell', 'raw', 'huawei', 'network_commands'],
             'winrm': ['win_shell', 'shell'],
         }
 
@@ -109,9 +109,29 @@ class JMSPermedInventory(JMSInventory):
             host['login_host'] = asset.address
             host['login_port'] = protocol.port
             host['login_user'] = account.username
-            host['login_password'] = account.secret
+            # (templated by Ansible with full rights: kept literal)
+            host['login_password'] = escape_jinja2_syntax(account.secret)
             host['login_db'] = asset.spec_info.get('db_name', '')
             host['ansible_python_interpreter'] = '{{ local_python_interpreter }}'
+            if gateway:
+                host['jms_gateway'] = {
+                    'address': gateway.address, 'port': gateway.port,
+                    'username': gateway.username, 'secret': gateway.password,
+                    'private_key_path': gateway.private_key_path
+                }
+                host['jms_asset']['port'] = protocol.port
+            return host
+        if self.module == 'network_commands':
+            # XPAM Automation library: device commands run here (XPAM's device drivers), signed in as the account
+            host['ansible_connection'] = 'local'
+            host['ansible_python_interpreter'] = '{{ local_python_interpreter }}'
+            host['login_host'] = asset.address
+            host['login_port'] = protocol.port
+            host['login_user'] = account.username
+            host['login_secret_type'] = account.secret_type
+            host['login_password'] = escape_jinja2_syntax(account.secret) if account.secret_type == 'password' else ''
+            host['login_private_key_path'] = account.get_private_key_path(path_dir) or ''
+            host['device_platform'] = escape_jinja2_syntax(platform.name) if platform else ''
             if gateway:
                 host['jms_gateway'] = {
                     'address': gateway.address, 'port': gateway.port,
@@ -224,6 +244,8 @@ class Job(JMSOrgBaseModel, PeriodTaskModelMixin):
     def material(self) -> str:
         if self.type == 'script':
             info = json.loads(self.args or '{}')
+            if info.get('library'):
+                return "library:{}".format(info['library'])
             return "script:{}:v{}".format(self.script.name if self.script else info.get('name', ''), info.get('version', ''))
         if self.type == 'adhoc':
             return "{}:{}".format(self.module, self.args)
@@ -405,6 +427,18 @@ class JobExecution(JMSOrgBaseModel):
                 user_job=True,
                 remote=runner_enabled(),
             )
+        elif self.current_job.type == Types.script and self.script_info.get('kind') == 'device':
+            runner = AdHocRunner(
+                self.inventory_path,
+                'network_commands',
+                'network_commands',
+                timeout=self.current_job.timeout,
+                module_args=self.device_module_args(),
+                pattern="all",
+                project_dir=self.private_dir,
+                extra_vars=extra_vars,
+                remote=runner_enabled(),
+            )
         elif self.current_job.type == Types.script:
             runner = PlaybookRunner(
                 self.inventory_path,
@@ -476,26 +510,45 @@ class JobExecution(JMSOrgBaseModel):
         os.chmod(entry, 0o600)
         return entry
 
+    def device_module_args(self):
+        """A device item's module arguments: the sign-in from XPAM's inventory, its commands kept literal."""
+        commands = escape_jinja2_syntax(self.script_info.get('commands') or {})
+        return json.dumps({
+            'login_host': '{{ login_host }}', 'login_port': '{{ login_port }}', 'login_user': '{{ login_user }}',
+            'login_password': '{{ login_password }}', 'login_secret_type': '{{ login_secret_type }}',
+            'login_private_key_path': '{{ login_private_key_path }}', 'platform': '{{ device_platform }}',
+            'commands': commands, 'timeout': 30,
+        })
+
     def script_extra_vars(self, extra_vars):
         return dict(extra_vars)
 
     def check_script(self):
         """The owner's rules for scripts that are not approved, and the command filter rules on its lines."""
         from ops.models.script import Script
-        script = Script.objects.filter(id=self.current_job.script_id).first() if self.current_job.script_id else None
-        if not script:
-            raise Exception('The script no longer exists')
-        if script.version != self.script_info.get('version'):
-            raise Exception('The script changed after this run was started; start it again')
-        refusal = script.run_refusal(self.creator, list(self.inventory.assets))
-        if refusal:
-            raise Exception(str(refusal))
+        from ops.library import get_item
+        if self.script_info.get('library'):
+            # (an item of XPAM's library: XPAM wrote it, it needs no approval)
+            if not get_item(self.script_info['library']):
+                raise Exception('This automation is no longer in the library')
+        else:
+            script = Script.objects.filter(id=self.current_job.script_id).first() if self.current_job.script_id else None
+            if not script:
+                raise Exception('The script no longer exists')
+            if script.version != self.script_info.get('version'):
+                raise Exception('The script changed after this run was started; start it again')
+            refusal = script.run_refusal(self.creator, list(self.inventory.assets))
+            if refusal:
+                raise Exception(str(refusal))
         for asset in self.inventory.assets:
             acls = CommandFilterACL.filter_queryset(user=self.creator, asset=asset, is_active=True,
                                                     account_username=self.current_job.runas)
             for acl in acls:
                 for cg in acl.command_groups.all():
-                    for line in (self.script_info.get('content') or '').splitlines():
+                    lines = (self.script_info.get('content') or '').splitlines()
+                    for vendor_commands in (self.script_info.get('commands') or {}).values():
+                        lines += list(vendor_commands)
+                    for line in lines:
                         if not line.strip() or line.strip().startswith('#'):
                             continue
                         matched, __ = cg.match(line)

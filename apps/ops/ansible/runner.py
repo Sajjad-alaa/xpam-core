@@ -89,7 +89,7 @@ def clean_upload_dest(dest_path):
 
 class AdHocRunner:
     cmd_modules_choices = ('shell', 'raw', 'command', 'script', 'win_shell')
-    need_local_connection_modules_choices = ("mysql", "postgresql", "sqlserver", "huawei")
+    need_local_connection_modules_choices = ("mysql", "postgresql", "sqlserver", "huawei", "network_commands")
 
     def __init__(self, inventory, job_module, module, module_args='', pattern='*', project_dir='/tmp/', extra_vars=None,
                  dry_run=False, timeout=-1, remote=False):

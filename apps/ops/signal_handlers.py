@@ -215,3 +215,34 @@ class JobExecutionPubSub(LazyObject):
 
 
 job_execution_stop_pub_sub = JobExecutionPubSub()
+
+
+# XPAM Automation: "a server is added" triggers
+def _asset_created(sender, instance, created, **kwargs):
+    if not created:
+        return
+    asset_id, org_id = str(instance.id), str(instance.org_id)
+
+    def fire():
+        from .models import AutomationTrigger
+        from .tasks import run_automation_trigger
+        from orgs.utils import tmp_to_root_org
+        with tmp_to_root_org():
+            triggers = list(AutomationTrigger.objects.filter(org_id=org_id, is_active=True, event='asset_created')
+                            .values_list('id', 'delay_minutes'))
+        for trigger_id, delay in triggers:
+            # (later: the server's nodes, accounts and permissions are set after it is created)
+            run_automation_trigger.apply_async((str(trigger_id), asset_id), countdown=max(0, delay) * 60)
+
+    transaction.on_commit(fire)
+
+
+def connect_asset_triggers():
+    from django.db.models.signals import post_save
+    from assets.models import Asset
+    post_save.connect(_asset_created, sender=Asset, dispatch_uid='xpam_automation_asset_created')
+    for model in Asset.__subclasses__():
+        post_save.connect(_asset_created, sender=model, dispatch_uid='xpam_automation_asset_created_%s' % model.__name__)
+
+
+connect_asset_triggers()

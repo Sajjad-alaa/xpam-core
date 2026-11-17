@@ -72,7 +72,76 @@ def run_ops_job(job_id):
         execution.creator = job.creator
         if job.periodic_variable:
             execution.parameters = JobExecutionSerializer().validate_parameters(job.periodic_variable)
-        _run_ops_job_execution(execution)
+        execution.save()
+        # XPAM: the run itself in its own task, with a time limit that follows the job (this task's 60 s would end
+        # every scheduled run that takes longer)
+        dispatch_execution(execution, job.assets.count() + job.nodes.count(), job.timeout)
+
+
+def dispatch_execution(execution, server_count, timeout):
+    import math
+    rounds = max(1, math.ceil(max(1, server_count) / 20))
+    soft = max(60, int(timeout or 0)) * rounds + 180
+    run_ops_job_execution.apply_async((str(execution.id),), task_id=str(execution.id),
+                                      soft_time_limit=soft, time_limit=soft + 60)
+
+
+@shared_task(
+    soft_time_limit=120,
+    queue="ansible",
+    verbose_name=_("Run automation trigger"),
+    description=_("XPAM Automation: runs a script or library item on a server that was just added")
+)
+def run_automation_trigger(trigger_id, asset_id):
+    """A trigger fired for a new server: the run, as the trigger's creator, on that server only."""
+    import json
+    import uuid
+    from assets.models import Asset
+    from .models import AutomationTrigger
+    with tmp_to_root_org():
+        trigger = AutomationTrigger.objects.filter(id=trigger_id, is_active=True).first()
+        asset = Asset.objects.filter(id=asset_id).first()
+    if not trigger or not asset or not trigger.creator:
+        return
+    if not settings.SECURITY_COMMAND_EXECUTION or not automation_licensed():
+        return
+    from .api.script import script_info, library_info, job_module_of, LibraryParams
+    from .serializers.script import check_values
+    from .library import get_item
+    with tmp_to_org(trigger.org):
+        if not trigger.matches(asset):
+            return
+        try:
+            if trigger.script_id:
+                script = trigger.script
+                if not script.is_approved:
+                    logger.warning('Trigger %s: the script %s is not approved; not run', trigger, script)
+                    return
+                plain, secret = check_values(script, trigger.parameters, require_secrets=False)
+                info = script_info(script, plain, {})
+            else:
+                item = get_item(trigger.library)
+                if not item:
+                    logger.warning('Trigger %s: library item %s not found', trigger, trigger.library)
+                    return
+                plain, secret = check_values(LibraryParams(item), trigger.parameters, require_secrets=False)
+                info = library_info(item, plain, {})
+        except Exception as e:
+            logger.warning('Trigger %s: %s', trigger, e)
+            return
+        job = Job.objects.create(
+            name='trigger-%s' % uuid.uuid4().hex[:12], instant=True, type=Types.script,
+            script=trigger.script, module=job_module_of(info), args=json.dumps(info), runas=trigger.runas,
+            runas_policy=trigger.runas_policy, timeout=info.get('timeout') or 600, creator=trigger.creator,
+            org_id=trigger.org_id,
+        )
+        job.assets.set([asset])
+        execution = job.create_execution()
+        execution.creator = trigger.creator
+        execution.parameters = {'values': plain, 'trigger': str(trigger.id)}
+        execution.save()
+        AutomationTrigger.objects.filter(id=trigger.id).update(date_last_run=timezone.now(), last_execution=execution)
+        dispatch_execution(execution, 1, job.timeout)
 
 
 def job_execution_task_activity_callback(self, execution_id, *args, **kwargs):

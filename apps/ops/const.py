@@ -102,6 +102,7 @@ class JobModules(models.TextChoices):
     sqlserver = 'sqlserver', _('SQLServer')
     raw = 'raw', _('Raw')
     huawei = 'huawei', _('HUAWEI')
+    network_commands = 'network_commands', _('Network device commands')
 
 
 class AdHocModules(models.TextChoices):

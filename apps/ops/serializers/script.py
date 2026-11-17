@@ -13,7 +13,7 @@ from ..models.script import PARAM_NAME, RESERVED_PARAM
 
 __all__ = [
     'ScriptSerializer', 'ScriptRunSerializer', 'ScriptReviewSerializer', 'JobExecutionHostSerializer',
-    'RetryFailedSerializer', 'check_values',
+    'RetryFailedSerializer', 'check_values', 'ScriptScheduleSerializer', 'AutomationTriggerSerializer',
 ]
 
 # what changes the script that runs: a change needs a new approval
@@ -165,6 +165,19 @@ class ScriptRunSerializer(serializers.Serializer):
         return attrs
 
 
+class ScriptScheduleSerializer(ScriptRunSerializer):
+    name = serializers.CharField(max_length=128, required=False, allow_blank=True, label=_('Name'))
+    crontab = serializers.CharField(max_length=128, required=False, allow_blank=True, label=_('Crontab'))
+    interval = serializers.IntegerField(required=False, allow_null=True, min_value=1, max_value=24 * 365,
+                                        label=_('Every (hours)'))
+
+    def validate_crontab(self, value):
+        if value:
+            from ops.mixin import PeriodTaskSerializerMixin
+            PeriodTaskSerializerMixin.validate_crontab(self, value)
+        return value
+
+
 class ScriptReviewSerializer(serializers.Serializer):
     comment = serializers.CharField(max_length=1024, required=False, allow_blank=True, default='')
 
@@ -182,3 +195,60 @@ class JobExecutionHostSerializer(serializers.ModelSerializer):
         fields = ['id', 'name', 'asset', 'status', 'rc', 'stdout', 'stderr', 'reason', 'date_start',
                   'date_finished', 'duration']
         read_only_fields = fields
+
+
+class AutomationTriggerSerializer(BulkOrgResourceModelSerializer):
+    creator = ReadableHiddenField(default=serializers.CurrentUserDefault())
+    nodes = ObjectRelatedField(queryset=Node.objects, many=True, required=False, label=_('Only in these nodes'))
+    script = ObjectRelatedField(queryset=Script.objects, required=False, allow_null=True, label=_('Script'))
+    creator_display = serializers.CharField(source='creator.name', read_only=True, default='', label=_('Creator'))
+    target_display = serializers.SerializerMethodField(label=_('Runs'))
+
+    class Meta:
+        from ..models import AutomationTrigger
+        model = AutomationTrigger
+        read_only_fields = ['id', 'date_last_run', 'last_execution', 'creator_display', 'target_display',
+                            'date_created', 'date_updated']
+        fields = read_only_fields + [
+            'name', 'event', 'script', 'library', 'nodes', 'platforms', 'parameters', 'runas', 'runas_policy',
+            'delay_minutes', 'is_active', 'comment', 'creator',
+        ]
+
+    def get_target_display(self, obj):
+        if obj.script_id:
+            return 'script: %s' % obj.script.name
+        from ..library import get_item
+        item = get_item(obj.library)
+        return 'library: %s' % (item['name'] if item else obj.library)
+
+    @staticmethod
+    def validate_delay_minutes(value):
+        if not 0 <= value <= 1440:
+            raise serializers.ValidationError(_('Between 0 and 1440 minutes'))
+        return value
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        script = attrs.get('script', getattr(self.instance, 'script', None))
+        library = attrs.get('library', getattr(self.instance, 'library', '')) or ''
+        if bool(script) == bool(library):
+            raise serializers.ValidationError(_('Choose either a script or a library item'))
+        if script is not None:
+            # (an automated run needs an approved script: owner rule)
+            if not script.is_approved:
+                raise serializers.ValidationError({'script': _('Only an approved script can run by itself')})
+            target = script
+        else:
+            from ..library import get_item
+            item = get_item(library)
+            if not item:
+                raise serializers.ValidationError({'library': _('No such library item')})
+
+            class Target:
+                parameters = item.get('parameters') or []
+            target = Target
+        _, secret = check_values(target, attrs.get('parameters', getattr(self.instance, 'parameters', {})),
+                                 require_secrets=False)
+        if secret:
+            raise serializers.ValidationError({'parameters': _('A trigger cannot keep secret values')})
+        return attrs

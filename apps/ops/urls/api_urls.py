@@ -18,6 +18,8 @@ bulk_router.register(r'jobs', api.JobViewSet, 'job')
 bulk_router.register(r'variables', api.VariableViewSet, 'variable')
 bulk_router.register(r'job-executions', api.JobExecutionViewSet, 'job-execution')
 bulk_router.register(r'scripts', api.ScriptViewSet, 'script')
+bulk_router.register(r'library', api.LibraryViewSet, 'library')
+bulk_router.register(r'automation-triggers', api.AutomationTriggerViewSet, 'automation-trigger')
 router.register(r'celery/period-tasks', api.CeleryPeriodTaskViewSet, 'celery-period-task')
 
 router.register(r'tasks', api.CeleryTaskViewSet, 'task')
